@@ -1,0 +1,507 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <WebServer.h>
+
+// Konfiguracja ekranu OLED (128x64, I2C: SDA=21, SCL=22)
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET    -1
+#define SCREEN_ADDRESS 0x3C
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+// Konfiguracja fizycznych pinow K1 - K4
+#define PIN_K1 18  // Buźka
+#define PIN_K2 19  // Pulpit
+#define PIN_K3 23  // Wokwi LED ON
+#define PIN_K4 5   // Wokwi LED OFF
+
+// Dane sieci Wi-Fi
+const char* ssid     = "KCKU_LM";
+const char* password = "banan1999";
+
+// Broker MQTT
+const char* mqtt_server = "broker.hivemq.com";
+const int   mqtt_port   = 1883;
+
+// Tematy MQTT
+const char* topic_temp    = "kcku1/dht11/temp";
+const char* topic_hum     = "kcku2/humidity";
+const char* topic_led_cmd = "kcku2/led/cmd";
+
+WiFiClient espClient;
+PubSubClient client(espClient);
+WebServer server(80);
+
+// Zmienne stanu
+String currentTemp = "--";
+String currentHum  = "--";
+String mqttStatus  = "Rozlaczono";
+unsigned long lastMqttRetry = 0;
+
+enum ScreenMode {
+  MODE_MAIN,
+  MODE_SMILE
+};
+ScreenMode currentScreen = MODE_MAIN;
+
+// Zmienne do debouncingu
+unsigned long lastBtnCheck = 0;
+int lastK1State = HIGH;
+int lastK2State = HIGH;
+int lastK3State = HIGH;
+int lastK4State = HIGH;
+
+// Kod dashboardu HTML + CSS + JS
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Centrum Sterowania IoT</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      margin: 0;
+      padding: 16px;
+      box-sizing: border-box;
+    }
+    .container {
+      background: #1e293b;
+      padding: 24px;
+      border-radius: 16px;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.4);
+      width: 100%;
+      max-width: 440px;
+      border: 1px solid #334155;
+      text-align: center;
+    }
+    h1 {
+      font-size: 1.1rem;
+      letter-spacing: 1px;
+      text-transform: uppercase;
+      color: #94a3b8;
+      margin: 0 0 12px 0;
+    }
+    .status-badge {
+      display: inline-block;
+      padding: 4px 14px;
+      border-radius: 9999px;
+      font-size: 0.8rem;
+      background: #334155;
+      color: #e2e8f0;
+      margin-bottom: 20px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .tile {
+      background: #0f172a;
+      padding: 16px 10px;
+      border-radius: 12px;
+      border: 1px solid #334155;
+    }
+    .tile-title {
+      font-size: 0.75rem;
+      color: #94a3b8;
+      margin-bottom: 6px;
+    }
+    .val-temp {
+      font-size: 2rem;
+      font-weight: 700;
+      color: #38bdf8;
+    }
+    .val-hum {
+      font-size: 2rem;
+      font-weight: 700;
+      color: #34d399;
+    }
+    .unit {
+      font-size: 1rem;
+      font-weight: 400;
+      color: #64748b;
+    }
+    .controls-card {
+      background: #0f172a;
+      padding: 16px;
+      border-radius: 12px;
+      border: 1px solid #334155;
+      margin-bottom: 14px;
+    }
+    .controls-title {
+      font-size: 0.8rem;
+      color: #94a3b8;
+      margin-bottom: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+    .btn-group {
+      display: flex;
+      gap: 10px;
+    }
+    button {
+      flex: 1;
+      padding: 12px 8px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: opacity 0.2s, transform 0.1s;
+    }
+    button:active {
+      transform: scale(0.97);
+    }
+    .btn-smile {
+      background: #eab308;
+      color: #0f172a;
+    }
+    .btn-main {
+      background: #3b82f6;
+      color: #ffffff;
+    }
+    .btn-on {
+      background: #16a34a;
+      color: #ffffff;
+    }
+    .btn-off {
+      background: #dc2626;
+      color: #ffffff;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Centrum Monitorowania i Sterowania</h1>
+    <div class="status-badge" id="mqtt-badge">MQTT: Laczenie...</div>
+
+    <div class="grid">
+      <div class="tile">
+        <div class="tile-title">kcku1 / TEMPERATURA</div>
+        <div class="val-temp"><span id="temp-val">--</span><span class="unit">&deg;C</span></div>
+      </div>
+      <div class="tile">
+        <div class="tile-title">kcku2 / WILGOTNOSC</div>
+        <div class="val-hum"><span id="hum-val">--</span><span class="unit">%</span></div>
+      </div>
+    </div>
+
+    <!-- Sterowanie widokiem OLED -->
+    <div class="controls-card">
+      <div class="controls-title">Wyswietlacz OLED (Lokalny)</div>
+      <div class="btn-group">
+        <button class="btn-smile" onclick="sendScreenCmd('smile')">[K1] Buzka &#128522;</button>
+        <button class="btn-main" onclick="sendScreenCmd('main')">[K2] Ekran glowny</button>
+      </div>
+    </div>
+
+    <!-- Sterowanie Wokwi -->
+    <div class="controls-card">
+      <div class="controls-title">Sterowanie Dioda (Wokwi kcku2)</div>
+      <div class="btn-group">
+        <button class="btn-on" onclick="sendLedCmd('on')">[K3] Wlacz</button>
+        <button class="btn-off" onclick="sendLedCmd('off')">[K4] Wylacz</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    async function fetchData() {
+      try {
+        const res = await fetch('/data');
+        if (res.ok) {
+          const data = await res.json();
+          document.getElementById('temp-val').innerText = data.temp;
+          document.getElementById('hum-val').innerText = data.hum;
+          
+          const badge = document.getElementById('mqtt-badge');
+          badge.innerText = 'MQTT: ' + data.status;
+          badge.style.background = data.status === 'Online' ? '#166534' : '#991b1b';
+        }
+      } catch (err) {
+        console.error('Blad odczytu:', err);
+      }
+    }
+
+    async function sendScreenCmd(view) {
+      try {
+        await fetch('/screen/' + view);
+      } catch (err) {
+        console.error('Blad przelaczania ekranu:', err);
+      }
+    }
+
+    async function sendLedCmd(action) {
+      try {
+        await fetch('/led/' + action);
+      } catch (err) {
+        console.error('Blad sterowania LED:', err);
+      }
+    }
+
+    setInterval(fetchData, 2000);
+    fetchData();
+  </script>
+</body>
+</html>
+)rawliteral";
+
+// Rysowanie grafiki uśmiechniętej buźki
+void drawSmileyFace() {
+  display.clearDisplay();
+
+  // Twarz
+  display.drawCircle(64, 32, 28, SSD1306_WHITE);
+  display.drawCircle(64, 32, 27, SSD1306_WHITE);
+
+  // Oczy
+  display.fillCircle(53, 24, 4, SSD1306_WHITE);
+  display.fillCircle(75, 24, 4, SSD1306_WHITE);
+
+  // Uśmiech
+  display.drawLine(48, 38, 54, 46, SSD1306_WHITE);
+  display.drawLine(54, 46, 74, 46, SSD1306_WHITE);
+  display.drawLine(74, 46, 80, 38, SSD1306_WHITE);
+  
+  display.drawLine(48, 39, 54, 47, SSD1306_WHITE);
+  display.drawLine(54, 47, 74, 47, SSD1306_WHITE);
+  display.drawLine(74, 47, 80, 39, SSD1306_WHITE);
+
+  display.display();
+}
+
+// Główny pulpit pomiarowy
+void drawMainScreen() {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  // IP
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print("IP: ");
+  display.println(WiFi.localIP());
+  display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
+
+  // Temp
+  display.setCursor(0, 16);
+  display.setTextSize(1);
+  display.print("TEMP: ");
+  display.setTextSize(2);
+  display.setCursor(40, 14);
+  display.print(currentTemp);
+  if (currentTemp != "--") {
+    display.setTextSize(1);
+    display.print(" ");
+    display.drawCircle(display.getCursorX() + 1, display.getCursorY() + 1, 2, SSD1306_WHITE);
+    display.setCursor(display.getCursorX() + 6, display.getCursorY());
+    display.print("C");
+  }
+
+  display.drawLine(0, 34, 127, 34, SSD1306_WHITE);
+
+  // Wilg
+  display.setCursor(0, 44);
+  display.setTextSize(1);
+  display.print("WILG: ");
+  display.setTextSize(2);
+  display.setCursor(40, 42);
+  display.print(currentHum);
+  if (currentHum != "--") {
+    display.setTextSize(1);
+    display.print(" %");
+  }
+
+  display.display();
+}
+
+void updateDisplay() {
+  if (currentScreen == MODE_SMILE) {
+    drawSmileyFace();
+  } else {
+    drawMainScreen();
+  }
+}
+
+// Obsługa fizycznych tact-switchy
+void handleButtons() {
+  if (millis() - lastBtnCheck < 50) return;
+  lastBtnCheck = millis();
+
+  int k1 = digitalRead(PIN_K1);
+  int k2 = digitalRead(PIN_K2);
+  int k3 = digitalRead(PIN_K3);
+  int k4 = digitalRead(PIN_K4);
+
+  // K1: Buźka
+  if (k1 == LOW && lastK1State == HIGH) {
+    currentScreen = MODE_SMILE;
+    updateDisplay();
+  }
+
+  // K2: Ekran główny
+  if (k2 == LOW && lastK2State == HIGH) {
+    currentScreen = MODE_MAIN;
+    updateDisplay();
+  }
+
+  // K3: Dioda ON
+  if (k3 == LOW && lastK3State == HIGH) {
+    if (client.connected()) client.publish(topic_led_cmd, "ON");
+  }
+
+  // K4: Dioda OFF
+  if (k4 == LOW && lastK4State == HIGH) {
+    if (client.connected()) client.publish(topic_led_cmd, "OFF");
+  }
+
+  lastK1State = k1;
+  lastK2State = k2;
+  lastK3State = k3;
+  lastK4State = k4;
+}
+
+void callback(char* topic, byte* payload, unsigned int length) {
+  String message = "";
+  for (unsigned int i = 0; i < length; i++) {
+    message += (char)payload[i];
+  }
+  message.trim();
+
+  String topicStr = String(topic);
+  if (topicStr == topic_temp) {
+    currentTemp = message;
+  } else if (topicStr == topic_hum) {
+    currentHum = message;
+  }
+
+  if (currentScreen == MODE_MAIN) {
+    updateDisplay();
+  }
+}
+
+void reconnectMQTT() {
+  if (client.connected()) return;
+
+  unsigned long now = millis();
+  if (now - lastMqttRetry > 5000) {
+    lastMqttRetry = now;
+    mqttStatus = "Laczenie...";
+
+    String clientId = "ESP32Receiver-" + String(random(0xffff), HEX);
+    if (client.connect(clientId.c_str())) {
+      mqttStatus = "Online";
+      client.subscribe(topic_temp);
+      client.subscribe(topic_hum);
+      updateDisplay();
+    } else {
+      mqttStatus = "Blad";
+    }
+  }
+}
+
+// Endpointy serwera WWW
+void handleRoot() {
+  server.send(200, "text/html", INDEX_HTML);
+}
+
+void handleData() {
+  String json = "{";
+  json += "\"temp\":\"" + currentTemp + "\",";
+  json += "\"hum\":\"" + currentHum + "\",";
+  json += "\"status\":\"" + mqttStatus + "\"";
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+// Obsługa przycisków OLED z dashboardu
+void handleScreenSmile() {
+  currentScreen = MODE_SMILE;
+  updateDisplay();
+  server.send(200, "text/plain", "OK");
+}
+
+void handleScreenMain() {
+  currentScreen = MODE_MAIN;
+  updateDisplay();
+  server.send(200, "text/plain", "OK");
+}
+
+// Obsługa przycisków diody Wokwi z dashboardu
+void handleLedOn() {
+  if (client.connected()) {
+    client.publish(topic_led_cmd, "ON");
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void handleLedOff() {
+  if (client.connected()) {
+    client.publish(topic_led_cmd, "OFF");
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(PIN_K1, INPUT_PULLUP);
+  pinMode(PIN_K2, INPUT_PULLUP);
+  pinMode(PIN_K3, INPUT_PULLUP);
+  pinMode(PIN_K4, INPUT_PULLUP);
+
+  Wire.begin(21, 22);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) {
+    for (;;);
+  }
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 20);
+  display.println("Laczenie WiFi...");
+  display.display();
+
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(400);
+  }
+
+  client.setServer(mqtt_server, mqtt_port);
+  client.setCallback(callback);
+
+  // Rejestracja tras serwera WWW
+  server.on("/", handleRoot);
+  server.on("/data", handleData);
+  server.on("/screen/smile", handleScreenSmile);
+  server.on("/screen/main", handleScreenMain);
+  server.on("/led/on", handleLedOn);
+  server.on("/led/off", handleLedOff);
+  server.begin();
+
+  updateDisplay();
+}
+
+void loop() {
+  server.handleClient();
+
+  if (!client.connected()) {
+    reconnectMQTT();
+  } else {
+    client.loop();
+  }
+
+  handleButtons();
+}

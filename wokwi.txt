@@ -1,0 +1,112 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include "DHT.h"
+
+#define DHTPIN 15
+#define DHTTYPE DHT22
+DHT dht(DHTPIN, DHTTYPE);
+
+#define LED_PIN 2
+
+const char* ssid     = "Wokwi-GUEST";
+const char* password = "";
+
+const char* mqtt_server = "broker.hivemq.com";
+const int   mqtt_port   = 1883;
+
+const char* topic_humidity = "kcku2/humidity";
+const char* topic_led_cmd  = "kcku2/led/cmd";
+
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+unsigned long lastSendTime = 0;
+const unsigned long sendInterval = 2500;
+
+void callback(char* topic, byte* payload, unsigned int length) {
+  String message = "";
+  for (unsigned int i = 0; i < length; i++) {
+    message += (char)payload[i];
+  }
+  message.trim();
+
+  Serial.print("Komenda LED odebrana [");
+  Serial.print(topic);
+  Serial.print("]: ");
+  Serial.println(message);
+
+  if (String(topic) == topic_led_cmd) {
+    if (message == "ON") {
+      digitalWrite(LED_PIN, HIGH);
+      Serial.println(">>> DIODA ZAPALONA");
+    } else if (message == "OFF") {
+      digitalWrite(LED_PIN, LOW);
+      Serial.println(">>> DIODA ZGASZONA");
+    }
+  }
+}
+
+void setup_wifi() {
+  Serial.print("Laczenie z Wi-Fi Wokwi");
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(200);
+    Serial.print(".");
+  }
+  Serial.println("\nPolaczono!");
+}
+
+void reconnect() {
+  while (!client.connected()) {
+    Serial.print("Laczenie z HiveMQ...");
+    String clientId = "Wokwi-HumidityNode-" + String(random(0xffff), HEX);
+    
+    if (client.connect(clientId.c_str())) {
+      Serial.println(" Polaczono!");
+      // Subskrypcja komend sterowania dioda
+      client.subscribe(topic_led_cmd);
+    } else {
+      Serial.print(" Blad: ");
+      Serial.print(client.state());
+      Serial.println(". Ponowna proba za 3s...");
+      delay(3000);
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+
+  dht.begin();
+  setup_wifi();
+  
+  client.setServer(mqtt_server, mqtt_port);
+  client.setCallback(callback);
+}
+
+void loop() {
+  if (!client.connected()) {
+    reconnect();
+  }
+  client.loop();
+
+  unsigned long currentMillis = millis();
+  if (currentMillis - lastSendTime >= sendInterval) {
+    lastSendTime = currentMillis;
+
+    float humidity = dht.readHumidity();
+
+    if (!isnan(humidity)) {
+      char humStr[8];
+      dtostrf(humidity, 1, 1, humStr);
+      Serial.print("[kcku2] Wilgotnosc: ");
+      Serial.print(humStr);
+      Serial.println(" %");
+
+      client.publish(topic_humidity, humStr);
+    }
+  }
+}
